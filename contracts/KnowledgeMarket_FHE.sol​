@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { FHE, euint32, ebool } from "@fhevm/solidity/lib/FHE.sol";
+import { SepoliaConfig } from "@fhevm/solidity/config/ZamaConfig.sol";
+
+contract KnowledgeMarket_FHE is SepoliaConfig {
+    struct KnowledgeListing {
+        uint256 listingId;
+        address payable owner;
+        euint32 encryptedExpertiseArea;
+        euint32 encryptedExperienceLevel;
+        euint32 encryptedHourlyRate;
+        euint32 encryptedAvailability;
+        uint256 timestamp;
+    }
+
+    struct ConsultationSession {
+        uint256 sessionId;
+        uint256 listingId;
+        address requester;
+        euint32 encryptedDuration;
+        euint32 encryptedQuestionComplexity;
+        uint256 timestamp;
+        bool isCompleted;
+    }
+
+    struct DecryptedDetails {
+        string expertiseArea;
+        string experienceLevel;
+        uint32 hourlyRate;
+        string availability;
+        bool isRevealed;
+    }
+
+    uint256 public listingCount;
+    uint256 public sessionCount;
+    mapping(uint256 => KnowledgeListing) public knowledgeListings;
+    mapping(uint256 => ConsultationSession) public consultationSessions;
+    mapping(uint256 => DecryptedDetails) public decryptedDetails;
+    mapping(uint256 => uint256) private requestToListingId;
+
+    event ListingCreated(uint256 indexed listingId, address indexed owner);
+    event SessionRequested(uint256 indexed sessionId, uint256 indexed listingId);
+    event SessionCompleted(uint256 indexed sessionId);
+    event DetailsRevealed(uint256 indexed listingId);
+
+    modifier onlyOwner(uint256 listingId) {
+        require(msg.sender == knowledgeListings[listingId].owner, "Not owner");
+        _;
+    }
+
+    modifier onlyParticipant(uint256 sessionId) {
+        require(
+            msg.sender == consultationSessions[sessionId].requester ||
+            msg.sender == knowledgeListings[consultationSessions[sessionId].listingId].owner,
+            "Not participant"
+        );
+        _;
+    }
+
+    function createKnowledgeListing(
+        euint32 expertiseArea,
+        euint32 experienceLevel,
+        euint32 hourlyRate,
+        euint32 availability
+    ) public {
+        listingCount += 1;
+        uint256 newId = listingCount;
+
+        knowledgeListings[newId] = KnowledgeListing({
+            listingId: newId,
+            owner: payable(msg.sender),
+            encryptedExpertiseArea: expertiseArea,
+            encryptedExperienceLevel: experienceLevel,
+            encryptedHourlyRate: hourlyRate,
+            encryptedAvailability: availability,
+            timestamp: block.timestamp
+        });
+
+        decryptedDetails[newId] = DecryptedDetails({
+            expertiseArea: "",
+            experienceLevel: "",
+            hourlyRate: 0,
+            availability: "",
+            isRevealed: false
+        });
+
+        emit ListingCreated(newId, msg.sender);
+    }
+
+    function requestConsultation(
+        uint256 listingId,
+        euint32 duration,
+        euint32 questionComplexity
+    ) public payable {
+        require(!decryptedDetails[listingId].isRevealed, "Listing details not revealed");
+        
+        sessionCount += 1;
+        uint256 newSessionId = sessionCount;
+
+        consultationSessions[newSessionId] = ConsultationSession({
+            sessionId: newSessionId,
+            listingId: listingId,
+            requester: msg.sender,
+            encryptedDuration: duration,
+            encryptedQuestionComplexity: questionComplexity,
+            timestamp: block.timestamp,
+            isCompleted: false
+        });
+
+        emit SessionRequested(newSessionId, listingId);
+    }
+
+    function revealListingDetails(uint256 listingId) public onlyOwner(listingId) {
+        require(!decryptedDetails[listingId].isRevealed, "Already revealed");
+
+        KnowledgeListing storage listing = knowledgeListings[listingId];
+        
+        bytes32[] memory ciphertexts = new bytes32[](4);
+        ciphertexts[0] = FHE.toBytes32(listing.encryptedExpertiseArea);
+        ciphertexts[1] = FHE.toBytes32(listing.encryptedExperienceLevel);
+        ciphertexts[2] = FHE.toBytes32(listing.encryptedHourlyRate);
+        ciphertexts[3] = FHE.toBytes32(listing.encryptedAvailability);
+
+        uint256 reqId = FHE.requestDecryption(ciphertexts, this.decryptListingDetails.selector);
+        requestToListingId[reqId] = listingId;
+    }
+
+    function decryptListingDetails(
+        uint256 requestId,
+        bytes memory cleartexts,
+        bytes memory proof
+    ) public {
+        uint256 listingId = requestToListingId[requestId];
+        require(listingId != 0, "Invalid request");
+
+        DecryptedDetails storage details = decryptedDetails[listingId];
+        require(!details.isRevealed, "Already revealed");
+
+        FHE.checkSignatures(requestId, cleartexts, proof);
+
+        (string memory expertise, 
+         string memory experience, 
+         uint32 rate, 
+         string memory availability) = abi.decode(cleartexts, (string, string, uint32, string));
+        
+        details.expertiseArea = expertise;
+        details.experienceLevel = experience;
+        details.hourlyRate = rate;
+        details.availability = availability;
+        details.isRevealed = true;
+
+        emit DetailsRevealed(listingId);
+    }
+
+    function completeConsultation(uint256 sessionId) public onlyParticipant(sessionId) {
+        require(!consultationSessions[sessionId].isCompleted, "Already completed");
+        
+        consultationSessions[sessionId].isCompleted = true;
+        
+        KnowledgeListing storage listing = knowledgeListings[consultationSessions[sessionId].listingId];
+        uint256 paymentAmount = decryptedDetails[consultationSessions[sessionId].listingId].hourlyRate;
+        
+        listing.owner.transfer(paymentAmount);
+
+        emit SessionCompleted(sessionId);
+    }
+
+    function getListingDetails(uint256 listingId) public view returns (
+        string memory expertise,
+        string memory experience,
+        uint32 rate,
+        string memory availability,
+        bool isRevealed
+    ) {
+        DecryptedDetails storage d = decryptedDetails[listingId];
+        return (d.expertiseArea, d.experienceLevel, d.hourlyRate, d.availability, d.isRevealed);
+    }
+
+    function getSessionDetails(uint256 sessionId) public view onlyParticipant(sessionId) returns (
+        uint256 listingId,
+        address requester,
+        uint256 timestamp,
+        bool isCompleted
+    ) {
+        ConsultationSession storage s = consultationSessions[sessionId];
+        return (s.listingId, s.requester, s.timestamp, s.isCompleted);
+    }
+
+    function calculateEncryptedSessionCost(
+        euint32 hourlyRate,
+        euint32 duration
+    ) public pure returns (euint32) {
+        return FHE.mul(hourlyRate, duration);
+    }
+}
